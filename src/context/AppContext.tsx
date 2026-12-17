@@ -1,9 +1,19 @@
-import React, { createContext, useContext, useEffect, useState, useRef } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useMemo, useState, useRef } from 'react';
+import * as Crypto from 'expo-crypto';
 import { AppState, Player, Round, RoundEdit } from '../types';
 import * as storage from '../utils/storage';
 import { createNewRound, updateScore } from '../utils/gameLogic';
 import { activateKeepAwakeAsync, deactivateKeepAwake } from 'expo-keep-awake';
 import { AppState as RNAppState, AppStateStatus } from 'react-native';
+import { createRecordingReducer } from '../sync/syncedReducer';
+import type { SyncAction } from '../sync/syncedReducer';
+import { EMPTY_SYNCED_DATA } from '../sync/types';
+import type { SyncedData } from '../sync/types';
+import type { SyncStore } from '../sync/engine';
+import type { SyncApi } from '../sync/syncController';
+import { useSync } from '../sync/useSync';
+
+const recordingReducer = createRecordingReducer(Crypto.randomUUID, () => new Date().toISOString());
 
 /**
  * Interface defining all the methods available in the AppContext
@@ -36,6 +46,12 @@ interface AppContextType extends AppState {
   hasEditChanges: () => boolean;
   /** Switch to a different course */
   switchCourse: (courseName: string) => Promise<void>;
+  /** The synced rounds, the signed-in account and the sync status */
+  synced: SyncedData;
+  /** Sign in, sign out, delete the account, request a sync */
+  sync: SyncApi;
+  /** Hide the "you were signed out" notice */
+  dismissSyncNotice: () => void;
 }
 
 /**
@@ -57,6 +73,23 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     editState: null,
   });
   
+  // Rounds, account and sync state. The sync engine reads state right after each of its dispatches, before React
+  // re-renders, so the ref is the source of truth and React state mirrors it for rendering.
+  const syncedRef = useRef<SyncedData>(EMPTY_SYNCED_DATA);
+  const [synced, setSynced] = useState<SyncedData>(EMPTY_SYNCED_DATA);
+  const [hasLoaded, setHasLoaded] = useState(false);
+  const dispatch = useCallback((action: SyncAction) => {
+    syncedRef.current = recordingReducer(syncedRef.current, action);
+    setSynced(syncedRef.current);
+  }, []);
+  const store = useMemo<SyncStore>(() => ({ getState: () => syncedRef.current, dispatch }), [dispatch]);
+
+  useEffect(() => {
+    if (hasLoaded) storage.saveSyncedData(synced);
+  }, [synced, hasLoaded]);
+
+  const sync = useSync({ store, isLoaded: hasLoaded, outboxLength: synced.sync.outbox.length });
+
   // Ref to track the screen lock timer
   const screenLockTimerRef = useRef<NodeJS.Timeout | null>(null);
   const appStateRef = useRef<AppStateStatus>(RNAppState.currentState);
@@ -130,7 +163,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
    * Load the initial state from storage when the app starts
    */
   const loadInitialState = async () => {
-    const initialState = await storage.loadInitialState();
+    const [initialState, { account, sync: syncState }] = await Promise.all([
+      storage.loadInitialState(),
+      storage.getAccountAndSync(),
+    ]);
     
     // Set a default player if one doesn't exist
     if (!initialState.player) {
@@ -141,7 +177,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     
     // TIP: To use dummy data for testing or demos, change USE_DUMMY_DATA to true in src/utils/storage.ts
     
-    setState(current => ({ ...current, ...initialState }));
+    const { rounds = [], ...playState } = initialState;
+    dispatch({ type: 'LOAD', data: { rounds, account, sync: syncState } });
+    setHasLoaded(true);
+    setState(current => ({ ...current, ...playState }));
   };
 
   /**
@@ -181,7 +220,7 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
    * Start editing an existing round
    */
   const startEditMode = async (roundId: string) => {
-    const roundToEdit = state.rounds.find(round => round.id === roundId);
+    const roundToEdit = syncedRef.current.rounds.find(round => round.id === roundId);
     if (!roundToEdit) return;
 
     // Create a copy of the round to edit
@@ -244,18 +283,14 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     if (!state.currentRound) return;
 
     const completedRound = { ...state.currentRound, completed: true };
-    const updatedRounds = [...state.rounds, completedRound];
 
-    // Save the completed round to storage and clear currentRound
-    await Promise.all([
-      storage.saveRounds(updatedRounds),
-      storage.saveCurrentRound(null),
-    ]);
+    // The store persists the rounds (and queues the upload when signed in); clear the round in progress.
+    dispatch({ type: 'ADD_ROUND', round: completedRound });
+    await storage.saveCurrentRound(null);
 
     // Update state to show the completed round
     setState(current => ({
       ...current,
-      rounds: updatedRounds,
       currentRound: completedRound,
       gameState: 'game-complete',
     }));
@@ -267,19 +302,12 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   const saveRoundEdit = async () => {
     if (!state.currentRound || !state.editState) return;
     
-    // Find the original round and update it
-    const originalRoundIndex = state.rounds.findIndex(round => round.id === state.editState?.roundId);
-    if (originalRoundIndex === -1) return;
-    
-    const updatedRounds = [...state.rounds];
-    updatedRounds[originalRoundIndex] = state.currentRound;
-    
-    await storage.saveRounds(updatedRounds);
+    // The edited copy keeps the original's id, so it replaces that round.
+    dispatch({ type: 'REPLACE_ROUND', round: state.currentRound });
     await storage.saveCurrentRound(null);
     
     setState(current => ({
       ...current,
-      rounds: updatedRounds,
       currentRound: null,
       gameState: 'no-game',
       editState: null
@@ -320,17 +348,11 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
   };
 
   const deleteRound = async (roundId: string) => {
-    const updatedRounds = state.rounds.filter(round => round.id !== roundId);
-    await storage.saveRounds(updatedRounds);
-    setState(current => ({ ...current, rounds: updatedRounds }));
+    dispatch({ type: 'DELETE_ROUND', id: roundId });
   };
 
   const editRound = async (roundId: string, updatedRound: Round) => {
-    const updatedRounds = state.rounds.map(round =>
-      round.id === roundId ? updatedRound : round
-    );
-    await storage.saveRounds(updatedRounds);
-    setState(current => ({ ...current, rounds: updatedRounds }));
+    dispatch({ type: 'REPLACE_ROUND', round: { ...updatedRound, id: roundId } });
   };
 
   const switchCourse = async (courseName: string) => {
@@ -359,6 +381,10 @@ export function AppProvider({ children }: { children: React.ReactNode }) {
     <AppContext.Provider
       value={{
         ...state,
+        rounds: synced.rounds,
+        synced,
+        sync,
+        dismissSyncNotice: () => dispatch({ type: 'SET_SYNC_STATUS', notice: null }),
         setPlayer,
         startNewGame,
         startRound,

@@ -4,6 +4,8 @@
  */
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { Player, Round, AppState } from "../types";
+import { EMPTY_SYNC } from "../sync/types";
+import type { Account, SyncState, SyncedData } from "../sync/types";
 
 /**
  * Flag to control whether dummy data should be generated
@@ -21,6 +23,8 @@ const STORAGE_KEYS = {
   PLAYER: "@dialed:player",
   ROUNDS: "@dialed:rounds",
   CURRENT_ROUND: "@dialed:currentRound",
+  ACCOUNT: "@dialed:account",
+  SYNC: "@dialed:sync",
 };
 
 /**
@@ -203,6 +207,35 @@ export async function loadInitialState(): Promise<Partial<AppState>> {
 }
 
 /**
+ * Loads the signed-in account and sync state. Data saved before sync existed loads as signed out.
+ */
+export async function getAccountAndSync(): Promise<{ account: Account | null; sync: SyncState }> {
+  try {
+    const [[, accountJson], [, syncJson]] = await AsyncStorage.multiGet([STORAGE_KEYS.ACCOUNT, STORAGE_KEYS.SYNC]);
+    const sync = syncJson ? { ...EMPTY_SYNC, ...JSON.parse(syncJson) } : EMPTY_SYNC;
+    return { account: accountJson ? JSON.parse(accountJson) : null, sync };
+  } catch (error) {
+    return { account: null, sync: EMPTY_SYNC };
+  }
+}
+
+/**
+ * Saves rounds, account and sync state in one multiSet, so the outbox never lags the rounds it describes.
+ */
+export async function saveSyncedData(data: SyncedData): Promise<boolean> {
+  try {
+    await AsyncStorage.multiSet([
+      [STORAGE_KEYS.ROUNDS, JSON.stringify(data.rounds)],
+      [STORAGE_KEYS.ACCOUNT, JSON.stringify(data.account)],
+      [STORAGE_KEYS.SYNC, JSON.stringify(data.sync)],
+    ]);
+    return true;
+  } catch (error) {
+    return false;
+  }
+}
+
+/**
  * Clears all app data
  * Use with caution! This will delete all saved rounds and settings.
  *
@@ -214,6 +247,8 @@ export async function clearAllData(): Promise<boolean> {
       STORAGE_KEYS.PLAYER,
       STORAGE_KEYS.ROUNDS,
       STORAGE_KEYS.CURRENT_ROUND,
+      STORAGE_KEYS.ACCOUNT,
+      STORAGE_KEYS.SYNC,
     ]);
     return true;
   } catch (error) {
