@@ -28,12 +28,10 @@ bump-and-build: version-bump build-deploy
 install-ios:
 	@scripts/install_ios.sh
 
-# The sync API (server/): run it locally against a local Postgres with dev login enabled, or run its tests.
-# TEST_DATABASE_URL must point at a database the tests may wipe; without it the server tests skip.
-SERVER_DATABASE_URL ?= postgresql://postgres@127.0.0.1:5432/dialed
+# The sync API (server/): run it locally on a SQLite file (server/dialed-dev.db) with dev login enabled, or run its tests.
 .PHONY: server-dev server-test
 server-dev:
-	cd server && ALLOW_DEV_LOGIN=1 DATABASE_URL=$(SERVER_DATABASE_URL) uv run uvicorn dialed_api.app:app --reload --port 8000
+	cd server && ALLOW_DEV_LOGIN=1 uv run uvicorn dialed_api.app:app --reload --port 8000
 
 server-test:
 	cd server && uv run pytest -q

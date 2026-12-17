@@ -1,8 +1,7 @@
 from typing import Any
 
-from fastapi.testclient import TestClient
-
 from conftest import Login, make_round, upsert
+from fastapi.testclient import TestClient
 
 
 def test_delete_account_removes_only_that_users_data(client: TestClient, login: Login, db_connection: Any) -> None:

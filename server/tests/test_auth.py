@@ -1,18 +1,18 @@
 import datetime
+import pathlib
+import sqlite3
 from collections.abc import Iterator
 from dataclasses import dataclass
 from typing import Any
 
 import jwt
-import psycopg
-import psycopg.rows
 import pytest
+from conftest import Login, make_settings
 from cryptography.hazmat.primitives.asymmetric import rsa
 from fastapi.testclient import TestClient
 
 from dialed_api import app as app_module
 from dialed_api import auth, config
-from conftest import Login, make_settings
 
 KEY_ID = "test-key"
 APPLE_ISSUER = "https://appleid.apple.com"
@@ -75,7 +75,7 @@ def sign_in(client: TestClient, token: str, email: str | None = None) -> Any:
 
 
 def test_valid_token_creates_the_user_once(
-    client: TestClient, apple: FakeApple, db_connection: psycopg.Connection[psycopg.rows.DictRow]
+    client: TestClient, apple: FakeApple, db_connection: sqlite3.Connection
 ) -> None:
     first = sign_in(client=client, token=apple.token())
     second = sign_in(client=client, token=apple.token())
@@ -89,7 +89,7 @@ def test_valid_token_creates_the_user_once(
 
 
 def test_session_keys_are_stored_only_as_hashes(
-    client: TestClient, apple: FakeApple, db_connection: psycopg.Connection[psycopg.rows.DictRow]
+    client: TestClient, apple: FakeApple, db_connection: sqlite3.Connection
 ) -> None:
     session_key = sign_in(client=client, token=apple.token()).json()["sessionKey"]
 
@@ -184,8 +184,8 @@ def test_garbage_token_is_a_401(client: TestClient, apple: FakeApple) -> None:
 
 
 @pytest.fixture
-def client_without_dev_login() -> Iterator[TestClient]:
-    settings = make_settings(allow_dev_login=False)
+def client_without_dev_login(tmp_path: pathlib.Path) -> Iterator[TestClient]:
+    settings = make_settings(tmp_path=tmp_path, allow_dev_login=False)
     with TestClient(app_module.create_app(settings)) as test_client:
         yield test_client
 

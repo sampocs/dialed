@@ -4,9 +4,10 @@ import pathlib
 from typing import Any
 
 import pytest
+from conftest import Login, make_round
 from fastapi.testclient import TestClient
 
-from conftest import TEST_DATABASE_URL, Login, make_round
+from dialed_api import config
 
 SCRIPT = pathlib.Path(__file__).parents[1] / "scripts" / "import_rounds.py"
 _spec = importlib.util.spec_from_file_location("import_rounds", SCRIPT)
@@ -15,10 +16,15 @@ import_rounds = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(import_rounds)
 
 
+@pytest.fixture(autouse=True)
+def database_path(settings: config.Settings, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The script opens its own connection to the database the test's app uses."""
+    monkeypatch.setenv("DATABASE_PATH", settings.database_path)
+
+
 def run(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, rounds: list[dict[str, Any]], *args: str) -> int:
     path = tmp_path / "rounds.json"
     path.write_text(json.dumps(rounds))
-    monkeypatch.setenv("DATABASE_URL", TEST_DATABASE_URL or "")
     monkeypatch.setattr("sys.argv", ["import_rounds.py", str(path), *args])
     exit_code: int = import_rounds.main()
     return exit_code
@@ -27,7 +33,8 @@ def run(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path, rounds: list[di
 def apple_user(client: TestClient, db_connection: Any) -> dict[str, str]:
     """A non-dev account, as Sign in with Apple creates one."""
     session = client.post("/auth/dev", json={"name": "phone"}).json()
-    db_connection.execute("UPDATE users SET apple_sub = 'apple-sub' WHERE id = %s", (session["userId"],))
+    with db_connection:
+        db_connection.execute("UPDATE users SET apple_sub = 'apple-sub' WHERE id = ?", (session["userId"],))
     return {"Authorization": f"Bearer {session['sessionKey']}"}
 
 
@@ -62,3 +69,10 @@ def test_only_user_refuses_when_the_account_is_ambiguous(
     client: TestClient, monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path
 ) -> None:
     assert run(monkeypatch, tmp_path, [make_round("old1")], "--only-user") == 1
+
+
+def test_a_missing_database_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: pathlib.Path) -> None:
+    monkeypatch.setenv("DATABASE_PATH", str(tmp_path / "typo.db"))
+
+    assert run(monkeypatch, tmp_path, [make_round("old1")], "--only-user") == 1
+    assert not (tmp_path / "typo.db").exists()
