@@ -15,7 +15,9 @@ import { useApp } from '../context/AppContext';
 import { Round } from '../types';
 import Scorecard from '../components/Scorecard';
 import HoleEditor from '../components/HoleEditor';
-import { MaterialCommunityIcons } from '@expo/vector-icons';
+import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { AccountSheet } from '../components/AccountSheet';
+import { pendingBadgeCount } from '../sync/syncStatus';
 import { useNavigation } from '@react-navigation/native';
 import { BottomTabNavigationProp } from '@react-navigation/bottom-tabs';
 
@@ -39,8 +41,11 @@ export default function RoundsScreen() {
     updateHoleScore,
     saveRoundEdit,
     cancelRoundEdit,
-    hasEditChanges 
+    hasEditChanges,
+    synced,
   } = useApp();
+  const [isAccountOpen, setIsAccountOpen] = useState(false);
+  const pendingBadge = pendingBadgeCount(synced.sync);
   const [expandedRoundId, setExpandedRoundId] = useState<string | null>(null);
   const [selectedRound, setSelectedRound] = useState<Round | null>(null);
   const [showScorecardModal, setShowScorecardModal] = useState(false);
@@ -199,6 +204,23 @@ export default function RoundsScreen() {
       {/* Header */}
       <View style={styles.header}>
         <Text style={styles.title}>Rounds</Text>
+        <TouchableOpacity
+          onPress={() => setIsAccountOpen(true)}
+          hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+          testID="account-button"
+          accessibilityLabel="Account"
+        >
+          <Ionicons
+            name={synced.account ? 'person-circle' : 'person-circle-outline'}
+            size={30}
+            color={synced.account ? '#93C757' : '#B0B0B0'}
+          />
+          {pendingBadge !== null && (
+            <View style={styles.accountBadge}>
+              <Text style={styles.accountBadgeText}>{pendingBadge}</Text>
+            </View>
+          )}
+        </TouchableOpacity>
       </View>
       
       {/* Fixed filter section */}
@@ -373,6 +395,7 @@ export default function RoundsScreen() {
           )}
         </View>
       </Modal>
+      <AccountSheet isOpen={isAccountOpen} onClose={() => setIsAccountOpen(false)} />
     </View>
   );
 }
@@ -391,6 +414,23 @@ const styles = StyleSheet.create({
     paddingBottom: 15,
     backgroundColor: '#292929',
     zIndex: 10,
+  },
+  accountBadge: {
+    position: 'absolute',
+    top: -4,
+    right: -6,
+    minWidth: 18,
+    height: 18,
+    borderRadius: 9,
+    paddingHorizontal: 4,
+    backgroundColor: '#F5A623',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  accountBadgeText: {
+    color: '#000000',
+    fontSize: 11,
+    fontWeight: '700',
   },
   title: {
     fontSize: 24,

@@ -19,7 +19,8 @@
       "bundleIdentifier": "io.github.sampocs.dialed",
       "infoPlist": {
         "ITSAppUsesNonExemptEncryption": false
-      }
+      },
+      "usesAppleSignIn": true
     },
     "android": {
       "adaptiveIcon": {
@@ -34,8 +35,13 @@
     "extra": {
       "eas": {
         "projectId": "759df481-88e1-498d-945b-1e271b96bb13"
-      }
+      },
+      "apiUrl": "https://api-production-b8ae8198.up.railway.app"
     },
-    "owner": "sampochyly"
+    "owner": "sampochyly",
+    "plugins": [
+      "expo-secure-store",
+      "expo-apple-authentication"
+    ]
   }
 }
