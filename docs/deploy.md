@@ -8,7 +8,8 @@ Code). Everything about the deploy lives either there or in this file. The desig
 ## What runs
 
 - **Service `api`.** Built from `server/Dockerfile` (`rootDirectory: "server"`) off `main` of `sampocs/dialed`. Every
-  push to `main` redeploys it; there are deliberately no watch patterns (Railway skipped PR merge commits with them in
+  push to `main` redeploys it once GitHub Actions CI (`.github/workflows/ci.yaml`: server tests on Postgres, app jest
+  and typecheck) passes on that commit (`checkSuites: true`); there are deliberately no watch patterns (Railway skipped PR merge commits with them in
   Chestnut). Railway waits for `/health` before a deploy goes live. Migrations in `server/dialed_api/migrations/` run
   at startup, under an advisory lock.
 - **Service `Postgres`,** the stock `postgres:17` image on volume `postgres-volume`, reachable only on Railway's
@@ -20,7 +21,8 @@ Code). Everything about the deploy lives either there or in this file. The desig
 
 ## How a change ships
 
-- **Server code:** merge to `main`.
+- **Server code:** merge to `main`. CI runs on the PR and again on `main`; Railway deploys when it goes green, and a
+  red run deploys nothing.
 - **Infrastructure:** edit `.railway/railway.ts`, then `railway config plan` and `railway config apply` from the repo
   root (`npm install` first, so the CLI can load the `railway` SDK; link once with
   `railway link --project dialed --environment production`). Railway doesn't read `.railway/` during deploys.

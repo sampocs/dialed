@@ -37,7 +37,8 @@ export default defineRailway(() => {
     // Every push to main redeploys (no watch patterns: Railway judged PR merge commits by their empty file lists
     // and skipped them in Chestnut). An app-only push costs a few seconds of downtime, which the app's outbox absorbs.
     // Railway builds the Dockerfile in the root directory without being told to.
-    source: github("sampocs/dialed", { branch: "main", rootDirectory: "server" }),
+    // checkSuites: deploy a commit only after its GitHub Actions checks (.github/workflows/ci.yaml) pass.
+    source: github("sampocs/dialed", { branch: "main", rootDirectory: "server", checkSuites: true }),
     deploy: { healthcheckPath: "/health" },
     replicas: { [REGION]: 1 },
     env: {
