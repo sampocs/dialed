@@ -24,11 +24,13 @@ fi
 # The native project is committed (no prebuild), so only the pods need installing.
 (cd ios && pod install)
 
+# Building for the phone itself, not a generic device, lets -allowProvisioningUpdates register a new phone with
+# the team and add it to the signing profile; a generic build keeps reusing a profile that lacks it.
 xcodebuild \
   -workspace ios/Dialed.xcworkspace \
   -scheme Dialed \
   -configuration Release \
-  -destination "generic/platform=iOS" \
+  -destination "id=$DEVICE" \
   -derivedDataPath ios/build \
   -allowProvisioningUpdates \
   DEVELOPMENT_TEAM="$TEAM_ID" \
