@@ -4,7 +4,7 @@ import psycopg
 import psycopg.rows
 from fastapi.testclient import TestClient
 
-from conftest import Headers, Login, delete, entry, make_round, upsert
+from conftest import TEST_DATABASE_URL, Headers, Login, delete, entry, make_round, upsert
 from dialed_api import sync
 
 
@@ -66,12 +66,12 @@ def test_deleting_an_unknown_round_takes_no_seq(client: TestClient, login: Login
     assert pull(client, alice) == {"rounds": [], "position": 0, "more": False}
 
 
-def test_pull_pages_in_seq_order(client: TestClient, login: Login, db_connection: Any) -> None:
+def test_pull_pages_in_seq_order(client: TestClient, login: Login) -> None:
     alice = login(client, "alice")
     push(client, alice, *(upsert(f"e{i}", make_round(f"r{i}")) for i in range(5)))
     push(client, alice, upsert("e9", make_round("r0", scores=[2] * 18)))
 
-    with psycopg.connect(db_connection.info.dsn, row_factory=psycopg.rows.dict_row) as connection:
+    with psycopg.connect(TEST_DATABASE_URL or "", row_factory=psycopg.rows.dict_row) as connection:
         user_id = connection.execute("SELECT id FROM users").fetchone()["id"]  # type: ignore[index]
         first = sync.pull(connection, user_id=str(user_id), since=0, limit=4)
         second = sync.pull(connection, user_id=str(user_id), since=first.position, limit=4)
