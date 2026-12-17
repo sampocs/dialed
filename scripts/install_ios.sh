@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+# Builds the Release app and installs it on the first connected iPhone.
+# The phone must be unlocked and paired with this Mac (cable, or the same Wi-Fi once paired).
+# Usage: scripts/install_ios.sh   (or `make install-ios`)
+# On success it tells phone-installer (github.com/sampocs/phone-installer) which commit the phone has, so manual
+# installs count too.
+set -euo pipefail
+
+TEAM_ID="3W3H65F89G"
+APP_PATH="ios/build/Build/Products/Release-iphoneos/Dialed.app"
+
+cd "$(dirname "$0")/.."
+
+# Find the phone first, so a missing device fails before a multi-minute build.
+DEVICE=$(xcrun devicectl list devices | grep iPhone | grep -wE "connected|available" \
+  | grep -oE "[0-9A-F]{8}-([0-9A-F]{4}-){3}[0-9A-F]{12}" | head -1 || true)
+if [ -z "$DEVICE" ]; then
+  echo "No available iPhone found. Unlock it, plug it in, and trust this Mac." >&2
+  exit 1
+fi
+
+# The native project is committed (no prebuild), so only the pods need installing.
+(cd ios && pod install)
+
+xcodebuild \
+  -workspace ios/Dialed.xcworkspace \
+  -scheme Dialed \
+  -configuration Release \
+  -destination "generic/platform=iOS" \
+  -derivedDataPath ios/build \
+  -allowProvisioningUpdates \
+  DEVELOPMENT_TEAM="$TEAM_ID" \
+  | tail -20
+
+xcrun devicectl device install app --device "$DEVICE" "$APP_PATH"
+echo "Installed Dialed on $DEVICE"
+
+# Only when phone-installer is set up: a manual install shouldn't create folders on the Mac.
+if [ -d "$HOME/.phone-installer/installed" ]; then
+  git rev-parse HEAD >"$HOME/.phone-installer/installed/dialed"
+fi
