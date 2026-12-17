@@ -36,7 +36,7 @@
       "eas": {
         "projectId": "759df481-88e1-498d-945b-1e271b96bb13"
       },
-      "apiUrl": "https://REPLACE-WITH-RAILWAY-DOMAIN"
+      "apiUrl": "https://api-production-b8ae8198.up.railway.app"
     },
     "owner": "sampochyly",
     "plugins": [
