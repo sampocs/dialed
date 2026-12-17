@@ -8,12 +8,11 @@ change_seq > since, a page at a time.
 
 import json
 import math
+import sqlite3
 from enum import StrEnum
 from typing import Annotated, Any
 
 import fastapi
-import psycopg.types.json
-import psycopg_pool
 
 from dialed_api import auth, db, models
 from dialed_api.models import ChangeKind, CourseMode, PushStatus
@@ -46,38 +45,40 @@ class Rejection(StrEnum):
     TOO_LARGE = "round too large"
 
 
-Pool = Annotated[psycopg_pool.ConnectionPool[db.Connection], fastapi.Depends(db.request_pool)]
+Connection = Annotated[sqlite3.Connection, fastapi.Depends(db.request_connection)]
 UserId = Annotated[str, fastapi.Depends(auth.current_user_id)]
 
 
 @router.post("/push", response_model=models.PushResponse, response_model_exclude_none=True)
-def push_route(body: models.PushRequest, user_id: UserId, pool: Pool) -> models.PushResponse:
+def push_route(body: models.PushRequest, user_id: UserId, connection: Connection) -> models.PushResponse:
     """Apply a batch of outbox entries."""
-    with db.transaction(pool) as connection:
+    with db.transaction(connection):
         results = apply_entries(connection, user_id=user_id, entries=body.entries)
     return models.PushResponse(results=results)
 
 
 @router.get("/pull", response_model=models.PullResponse)
-def pull_route(user_id: UserId, pool: Pool, since: Annotated[int, fastapi.Query(ge=0)] = 0) -> models.PullResponse:
+def pull_route(
+    user_id: UserId, connection: Connection, since: Annotated[int, fastapi.Query(ge=0)] = 0
+) -> models.PullResponse:
     """Rounds changed after `since`."""
-    with db.transaction(pool) as connection:
+    with db.transaction(connection):
         return pull(connection, user_id=user_id, since=since)
 
 
 def apply_entries(
-    connection: db.Connection, user_id: str, entries: list[models.OutboxEntry]
+    connection: sqlite3.Connection, user_id: str, entries: list[models.OutboxEntry]
 ) -> list[models.PushResult]:
     """Apply entries in order. A bad entry is rejected and skipped; the rest still apply. Call inside a transaction."""
     return [_apply_entry(connection, user_id=user_id, entry=entry) for entry in entries]
 
 
-def pull(connection: db.Connection, user_id: str, since: int, limit: int = PAGE_SIZE) -> models.PullResponse:
+def pull(connection: sqlite3.Connection, user_id: str, since: int, limit: int = PAGE_SIZE) -> models.PullResponse:
     """The user's rounds with change_seq > since, in seq order, at most `limit` of them."""
     rows = connection.execute(
         """
         SELECT id, deleted, round, change_seq FROM rounds
-        WHERE user_id = %s AND change_seq > %s ORDER BY change_seq LIMIT %s
+        WHERE user_id = ? AND change_seq > ? ORDER BY change_seq LIMIT ?
         """,
         (user_id, since, limit + 1),
     ).fetchall()
@@ -85,7 +86,9 @@ def pull(connection: db.Connection, user_id: str, since: int, limit: int = PAGE_
 
     return models.PullResponse(
         rounds=[
-            models.PulledRound(id=row["id"], deleted=row["deleted"], round=None if row["deleted"] else row["round"])
+            models.PulledRound(
+                id=row["id"], deleted=bool(row["deleted"]), round=None if row["deleted"] else json.loads(row["round"])
+            )
             for row in page
         ],
         position=int(page[-1]["change_seq"]) if page else since,
@@ -96,7 +99,7 @@ def pull(connection: db.Connection, user_id: str, since: int, limit: int = PAGE_
 # --- Push: validation ---
 
 
-def _apply_entry(connection: db.Connection, user_id: str, entry: models.OutboxEntry) -> models.PushResult:
+def _apply_entry(connection: sqlite3.Connection, user_id: str, entry: models.OutboxEntry) -> models.PushResult:
     rejection = validate_change(entry.change)
     result = (
         models.PushResult(id=entry.id, status=PushStatus.REJECTED, reason=rejection)
@@ -107,7 +110,7 @@ def _apply_entry(connection: db.Connection, user_id: str, entry: models.OutboxEn
     # Recorded in the same transaction as the change, so an entry is either fully handled and recorded or
     # neither. Rejected entries are recorded too, so a replay gets the same answer.
     cursor = connection.execute(
-        "INSERT INTO applied_entries (user_id, entry_id) VALUES (%s, %s) ON CONFLICT DO NOTHING",
+        "INSERT INTO applied_entries (user_id, entry_id) VALUES (?, ?) ON CONFLICT DO NOTHING",
         (user_id, entry.id),
     )
     is_replay = cursor.rowcount == 0
@@ -194,7 +197,7 @@ def _is_int(value: Any, minimum: int = -MAX_SAFE_INTEGER, maximum: int = MAX_SAF
 # --- Push: applying ---
 
 
-def apply_change(connection: db.Connection, user_id: str, change: dict[str, Any]) -> None:
+def apply_change(connection: sqlite3.Connection, user_id: str, change: dict[str, Any]) -> None:
     """Apply an already-validated change, stamping the row it writes with the user's next seq."""
     match ChangeKind(change["kind"]):
         case ChangeKind.UPSERT_ROUND:
@@ -203,19 +206,19 @@ def apply_change(connection: db.Connection, user_id: str, change: dict[str, Any]
             _delete_round(connection, user_id=user_id, round_id=change["id"])
 
 
-def _upsert_round(connection: db.Connection, user_id: str, round_: dict[str, Any]) -> None:
+def _upsert_round(connection: sqlite3.Connection, user_id: str, round_: dict[str, Any]) -> None:
     # An upsert of a deleted row un-deletes it: the device re-sending a round means it exists again.
     course = round_["course"]
     connection.execute(
         """
         INSERT INTO rounds (user_id, id, played_at, course_mode, hole_count, course_name, total_score, differential,
                             round, deleted, change_seq)
-        VALUES (%(user_id)s, %(id)s, %(played_at)s, %(course_mode)s, %(hole_count)s, %(course_name)s,
-                %(total_score)s, %(differential)s, %(round)s, false, %(seq)s)
+        VALUES (:user_id, :id, :played_at, :course_mode, :hole_count, :course_name, :total_score, :differential,
+                :round, 0, :seq)
         ON CONFLICT (user_id, id) DO UPDATE SET
             played_at = excluded.played_at, course_mode = excluded.course_mode, hole_count = excluded.hole_count,
             course_name = excluded.course_name, total_score = excluded.total_score,
-            differential = excluded.differential, round = excluded.round, deleted = false,
+            differential = excluded.differential, round = excluded.round, deleted = 0,
             change_seq = excluded.change_seq
         """,
         {
@@ -227,21 +230,21 @@ def _upsert_round(connection: db.Connection, user_id: str, round_: dict[str, Any
             "course_name": round_["courseName"],
             "total_score": round_["totalScore"],
             "differential": round_["differential"],
-            "round": psycopg.types.json.Jsonb(round_),
+            "round": json.dumps(round_),
             "seq": db.next_seq(connection, user_id=user_id),
         },
     )
 
 
-def _delete_round(connection: db.Connection, user_id: str, round_id: str) -> None:
+def _delete_round(connection: sqlite3.Connection, user_id: str, round_id: str) -> None:
     # Deleting an id the server never saw is a no-op (it was added and deleted offline), so no seq is taken.
     exists = connection.execute(
-        "SELECT 1 FROM rounds WHERE user_id = %s AND id = %s", (user_id, round_id)
+        "SELECT 1 FROM rounds WHERE user_id = ? AND id = ?", (user_id, round_id)
     ).fetchone()
     if exists is None:
         return
 
     connection.execute(
-        "UPDATE rounds SET deleted = true, round = '{}'::jsonb, change_seq = %s WHERE user_id = %s AND id = %s",
+        "UPDATE rounds SET deleted = 1, round = '{}', change_seq = ? WHERE user_id = ? AND id = ?",
         (db.next_seq(connection, user_id=user_id), user_id, round_id),
     )

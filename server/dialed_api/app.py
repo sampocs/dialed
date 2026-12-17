@@ -9,19 +9,18 @@ from dialed_api import account, auth, config, db, models, sync
 
 
 def create_app(settings: config.Settings) -> fastapi.FastAPI:
-    """Open the pool and migrate at startup, then mount the routes. /auth/dev exists only when dev login is allowed."""
+    """Open and migrate the database, then mount the routes. /auth/dev exists only when dev login is allowed."""
+    connection = db.connect(settings.database_path)
+    db.migrate(connection)
 
     @contextlib.asynccontextmanager
-    async def lifespan(app: fastapi.FastAPI) -> AsyncIterator[None]:
-        pool = db.open_pool(settings.database_url)
-        with pool.connection() as connection:
-            db.migrate(connection)
-        app.state.pool = pool
+    async def lifespan(_: fastapi.FastAPI) -> AsyncIterator[None]:
         yield
-        pool.close()
+        connection.close()
 
     app = fastapi.FastAPI(title="Dialed API", lifespan=lifespan)
     app.state.settings = settings
+    app.state.connection = connection
     app.state.jwks = auth.JwksCache(settings.apple_jwks_url)
 
     app.include_router(auth.router)

@@ -1,50 +1,59 @@
 import pathlib
+import sqlite3
 
-import psycopg
-import psycopg.rows
 import pytest
 
-from conftest import TEST_DATABASE_URL
 from dialed_api import db
 
 
-def connect() -> db.Connection:
-    assert TEST_DATABASE_URL is not None
-    return psycopg.connect(TEST_DATABASE_URL, autocommit=True, row_factory=psycopg.rows.dict_row)
+def user_version(connection: sqlite3.Connection) -> int:
+    version: int = connection.execute("PRAGMA user_version").fetchone()[0]
+    return version
 
 
-def test_migrate_applies_every_migration_once() -> None:
-    with connect() as connection:
-        db.migrate(connection)
-        db.migrate(connection)
-        versions = [row["version"] for row in connection.execute("SELECT version FROM schema_migrations")]
-
-    assert versions == [1]
+def table_names(connection: sqlite3.Connection) -> set[str]:
+    return {row["name"] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
 
 
-def test_a_failing_migration_applies_nothing(tmp_path: pathlib.Path) -> None:
-    (tmp_path / "0001_ok.sql").write_text("CREATE TABLE ok (id int)")
-    (tmp_path / "0002_broken.sql").write_text("CREATE TABLE broken (")
+def test_migrate_applies_every_migration_once(tmp_path: pathlib.Path) -> None:
+    connection = db.connect(str(tmp_path / "test.db"))
 
-    with connect() as connection:
-        with pytest.raises(psycopg.errors.SyntaxError):
-            db.migrate(connection, migrations_dir=tmp_path)
-        exists = connection.execute("SELECT to_regclass('ok') AS t").fetchone()
+    db.migrate(connection)
+    db.migrate(connection)
 
-    assert exists is not None and exists["t"] is None
+    assert user_version(connection) == 1
+    assert {"users", "sessions", "rounds", "applied_entries"} <= table_names(connection)
+    assert connection.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+    assert connection.execute("PRAGMA foreign_keys").fetchone()[0] == 1
 
 
-def test_next_seq_counts_up_per_user() -> None:
-    with connect() as connection:
-        db.migrate(connection)
-        for user_id, sub in (("00000000-0000-0000-0000-00000000000a", "a"), ("00000000-0000-0000-0000-00000000000b", "b")):
-            connection.execute("INSERT INTO users (id, apple_sub) VALUES (%s, %s)", (user_id, sub))
+def test_a_failing_migration_rolls_back_and_keeps_the_version(tmp_path: pathlib.Path) -> None:
+    migrations = tmp_path / "migrations"
+    migrations.mkdir()
+    (migrations / "0001_first.sql").write_text("CREATE TABLE first (id INTEGER);")
+    (migrations / "0002_broken.sql").write_text("CREATE TABLE second (id INTEGER);\nTHIS IS NOT SQL;")
+    connection = db.connect(str(tmp_path / "test.db"))
 
-        seqs = [
-            db.next_seq(connection, user_id=user_id)
-            for user_id in ("00000000-0000-0000-0000-00000000000a",) * 2 + ("00000000-0000-0000-0000-00000000000b",)
-        ]
+    with pytest.raises(sqlite3.Error):
+        db.migrate(connection, migrations_dir=migrations)
+
+    assert user_version(connection) == 1
+    assert "first" in table_names(connection)
+    assert "second" not in table_names(connection)
+
+
+def test_next_seq_counts_up_per_user(tmp_path: pathlib.Path) -> None:
+    connection = db.connect(str(tmp_path / "test.db"))
+    db.migrate(connection)
+    with db.transaction(connection):
+        for user_id in ("a", "b"):
+            connection.execute(
+                "INSERT INTO users (id, apple_sub, created_at) VALUES (?, ?, '2026-12-17')", (user_id, f"sub-{user_id}")
+            )
+
+    with db.transaction(connection):
+        seqs = [db.next_seq(connection, "a"), db.next_seq(connection, "a"), db.next_seq(connection, "b")]
         with pytest.raises(LookupError):
-            db.next_seq(connection, user_id="00000000-0000-0000-0000-000000000000")
+            db.next_seq(connection, "nobody")
 
     assert seqs == [1, 2, 1]

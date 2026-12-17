@@ -1,9 +1,10 @@
-# Accounts, Postgres state and offline-first sync
+# Accounts, server state and offline-first sync
 
-Dialed adds Sign in with Apple and keeps each user's rounds in Postgres on Railway, so a new phone gets its history
+Dialed adds Sign in with Apple and keeps each user's rounds in SQLite on Railway, so a new phone gets its history
 back. Signed out, the app behaves exactly as today (rounds on the device only). Signing in uploads the device's rounds
 and turns on sync. The design is Chestnut's sync (`sampocs/chestnet-v2`, `docs/superpowers/specs/2026-12-05-sync-design.md`)
-with one record type, on Postgres instead of SQLite.
+with one record type, on the same SQLite-on-a-volume setup. (It was first built on Postgres; Sam chose SQLite
+because there is one user, deploys are rare, and it saves a second container.)
 
 ## Goals and non-goals
 
@@ -15,21 +16,21 @@ with one record type, on Postgres instead of SQLite.
 
 ## Data model
 
-### Server (Postgres)
+### Server (SQLite)
 
 | Table | Columns | Key |
 |---|---|---|
-| `users` | `id` uuid, `apple_sub` unique, `email` null, `created_at`, `last_seq` bigint default 0 | `id` |
+| `users` | `id` (uuid text), `apple_sub` unique, `email` null, `created_at`, `last_seq` default 0 | `id` |
 | `sessions` | `key_hash` (sha256 hex), `user_id`, `created_at`, `revoked_at` null | `key_hash` |
-| `rounds` | `user_id`, `id` (client id), `played_at` bigint (ms epoch), `course_mode` (`Indoor`/`Outdoor`), `hole_count` (9/18), `course_name`, `total_score`, `differential`, `round` jsonb (the app's whole `Round`), `deleted` bool, `change_seq` | `(user_id, id)` |
+| `rounds` | `user_id`, `id` (client id), `played_at` (ms epoch), `course_mode` (`Indoor`/`Outdoor`), `hole_count` (9/18), `course_name`, `total_score`, `differential`, `round` JSON text (the app's whole `Round`), `deleted` 0/1, `change_seq` | `(user_id, id)` |
 | `applied_entries` | `user_id`, `entry_id` | `(user_id, entry_id)` |
 
 - Every child table references `users(id) ON DELETE CASCADE`. Index `(user_id, change_seq)` on `rounds`.
-- **`change_seq`:** each write locks the user row (`UPDATE users SET last_seq = last_seq + 1 ... RETURNING`), so one
-  user's pushes are serialised and seqs only go up. A pull is one `SELECT` on `rounds`, so it sees only committed rows,
-  and since pushes for a user are serialised, a lower seq can never commit after a higher one is visible.
+- **`change_seq`:** `UPDATE users SET last_seq = last_seq + 1 ... RETURNING` inside the push's transaction. Every
+  read and write goes through one shared connection behind a lock, in `BEGIN IMMEDIATE` transactions, so a pull never
+  sees a push half-applied and a lower seq can never commit after a higher one is visible.
 - **Migrations:** numbered `.sql` files in `server/dialed_api/migrations/`, applied in order at startup and tracked in
-  `schema_migrations`, under a transaction-level advisory lock.
+  `PRAGMA user_version`, each in its own transaction with its version bump.
 
 ### Device (AsyncStorage)
 
@@ -105,19 +106,19 @@ no score, and the stats that need per-hole scores skip rounds without them.
 
 ## Server layout and deploy
 
-- `server/`: uv project, Python 3.13, FastAPI, uvicorn, psycopg 3 with `psycopg_pool`, PyJWT[crypto], httpx.
+- `server/`: uv project, Python 3.13, FastAPI, uvicorn, the standard library's `sqlite3` (WAL mode), PyJWT[crypto], httpx.
   `dialed_api/{app,config,db,auth,sync,account,models}.py`, `migrations/0001_init.sql`, tests in `server/tests/`
-  against a real Postgres (`TEST_DATABASE_URL`; skipped without it).
-- `server/Dockerfile`; Railway project `dialed` declared in `.railway/railway.ts`: a `Postgres` service (standard
-  `postgres:17` image on a volume) and an `api` service (root `server`, healthcheck `/health`, `DATABASE_URL` from
-  Postgres, `APPLE_BUNDLE_ID`, `PORT=8000`). Every push to `main` redeploys. `docs/deploy.md` covers the rest.
+  each on a fresh SQLite file.
+- `server/Dockerfile`; Railway project `dialed` declared in `.railway/railway.ts`: one `api` service (root `server`,
+  healthcheck `/health`, volume `api-data` at `/data`, `DATABASE_PATH=/data/dialed.db`, `APPLE_BUNDLE_ID`,
+  `PORT=8000`). Every push to `main` redeploys once GitHub Actions CI passes. `docs/deploy.md` covers the rest.
 - App: `expo-apple-authentication`, `expo-secure-store`, `expo-network`, `expo-crypto`, `expo-constants` (SDK 52
   versions); `ios.usesAppleSignIn` and the `com.apple.developer.applesignin` entitlement; `extra.apiUrl` in `app.json`,
   overridden in debug by `EXPO_PUBLIC_API_URL`.
 
 ## Testing
 
-- **pytest (Postgres):** idempotent replay, `change_seq` paging, un-delete, validation, user isolation, logout and
+- **pytest:** idempotent replay, `change_seq` paging, un-delete, validation, user isolation, logout and
   account deletion, Apple verification against a local RSA key, dev login off by default, the import script.
 - **jest:** `recordChanges`, `applyPull`, the engine with an in-memory fake server (replay after a lost response,
   offline, 401, first-sign-in merge, sign-out with unsent changes) and a seeded two-device property test.

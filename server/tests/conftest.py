@@ -1,56 +1,38 @@
 import json
 import os
 import pathlib
+import sqlite3
 from collections.abc import Callable, Iterator
 from typing import Any
 
-import psycopg
-import psycopg.rows
 import pytest
 from fastapi.testclient import TestClient
 
-from dialed_api import app as app_module
-from dialed_api import config
+# dialed_api.app builds a module-level app from the environment when imported (for uvicorn). Point it at an
+# in-memory database so importing it here never creates a database file in the working directory.
+os.environ["DATABASE_PATH"] = ":memory:"
+
+from dialed_api import app as app_module  # noqa: E402
+from dialed_api import config  # noqa: E402
 
 Headers = dict[str, str]
 Login = Callable[[TestClient, str], Headers]
 
-TEST_DATABASE_URL = os.environ.get("TEST_DATABASE_URL")
 COURSES_JSON = pathlib.Path(__file__).parents[2] / "src" / "utils" / "courses.json"
 
 
-
-def make_settings(*, allow_dev_login: bool) -> config.Settings:
-    assert TEST_DATABASE_URL is not None
+def make_settings(*, tmp_path: pathlib.Path, allow_dev_login: bool) -> config.Settings:
     return config.Settings(
-        database_url=TEST_DATABASE_URL,
+        database_path=str(tmp_path / "dialed-test.db"),
         apple_bundle_id=config.DEFAULT_APPLE_BUNDLE_ID,
         allow_dev_login=allow_dev_login,
         apple_jwks_url="https://example.test/auth/keys",
     )
 
 
-def pytest_collection_modifyitems(items: list[pytest.Item]) -> None:
-    if TEST_DATABASE_URL is not None:
-        return
-    skip = pytest.mark.skip(reason="TEST_DATABASE_URL is not set")
-    for item in items:
-        item.add_marker(skip)
-
-
-@pytest.fixture(autouse=True)
-def empty_database() -> None:
-    """Each test starts from an empty schema; the app's startup migrates it."""
-    if TEST_DATABASE_URL is None:
-        return
-    with psycopg.connect(TEST_DATABASE_URL, autocommit=True) as connection:
-        connection.execute("DROP SCHEMA public CASCADE")
-        connection.execute("CREATE SCHEMA public")
-
-
 @pytest.fixture
-def settings() -> config.Settings:
-    return make_settings(allow_dev_login=True)
+def settings(tmp_path: pathlib.Path) -> config.Settings:
+    return make_settings(tmp_path=tmp_path, allow_dev_login=True)
 
 
 @pytest.fixture
@@ -60,11 +42,10 @@ def client(settings: config.Settings) -> Iterator[TestClient]:
 
 
 @pytest.fixture
-def db_connection(client: TestClient) -> Iterator[psycopg.Connection[psycopg.rows.DictRow]]:
-    """A separate autocommit connection, for asserting on stored rows."""
-    assert TEST_DATABASE_URL is not None
-    with psycopg.connect(TEST_DATABASE_URL, autocommit=True, row_factory=psycopg.rows.dict_row) as connection:
-        yield connection
+def db_connection(client: TestClient) -> sqlite3.Connection:
+    """The app's own connection, for asserting on stored rows. Commit any write before the next request."""
+    connection: sqlite3.Connection = client.app.state.connection  # type: ignore[attr-defined]
+    return connection
 
 
 def login(client: TestClient, name: str) -> Headers:

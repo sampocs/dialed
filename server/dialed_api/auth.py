@@ -4,9 +4,10 @@ Session keys are random bearer tokens that never expire; only their sha256 is st
 deleting the account removes them all.
 """
 
+import datetime
 import hashlib
 import secrets
-import psycopg_pool
+import sqlite3
 import time
 import uuid
 from dataclasses import dataclass
@@ -108,45 +109,46 @@ def verify_apple_token(
     return AppleIdentity(sub=claims["sub"], email=claims.get("email"))
 
 
-def find_or_create_user(connection: db.Connection, *, apple_sub: str, email: str | None) -> StoredUser:
+def find_or_create_user(
+    connection: sqlite3.Connection, *, apple_sub: str, email: str | None
+) -> StoredUser:
     """The user for `apple_sub`, created on first sign-in. Apple sends the email only on the first sign-in,
     so a stored email is never replaced; it is filled in only if it was missing."""
     row = connection.execute(
         """
-        INSERT INTO users (id, apple_sub, email) VALUES (%s, %s, %s)
+        INSERT INTO users (id, apple_sub, email, created_at) VALUES (?, ?, ?, ?)
         ON CONFLICT (apple_sub) DO UPDATE SET email = COALESCE(users.email, excluded.email)
         RETURNING id, email
         """,
-        (uuid.uuid4(), apple_sub, email),
+        (str(uuid.uuid4()), apple_sub, email, _now()),
     ).fetchone()
-    assert row is not None  # INSERT ... ON CONFLICT DO UPDATE always returns the row.
-    return StoredUser(id=str(row["id"]), email=row["email"])
+    return StoredUser(id=row["id"], email=row["email"])
 
 
-def create_session(connection: db.Connection, user_id: str) -> str:
+def create_session(connection: sqlite3.Connection, user_id: str) -> str:
     """Start a session and return its raw key, which is never stored."""
     raw_key = secrets.token_urlsafe(_SESSION_KEY_BYTES)
     connection.execute(
-        "INSERT INTO sessions (key_hash, user_id) VALUES (%s, %s)",
-        (_hash_key(raw_key), user_id),
+        "INSERT INTO sessions (key_hash, user_id, created_at) VALUES (?, ?, ?)",
+        (_hash_key(raw_key), user_id, _now()),
     )
     return raw_key
 
 
-def resolve_session(connection: db.Connection, raw_key: str) -> str | None:
+def resolve_session(connection: sqlite3.Connection, raw_key: str) -> str | None:
     """The user id behind a live session key, or None if it is unknown or revoked."""
     row = connection.execute(
-        "SELECT user_id FROM sessions WHERE key_hash = %s AND revoked_at IS NULL",
+        "SELECT user_id FROM sessions WHERE key_hash = ? AND revoked_at IS NULL",
         (_hash_key(raw_key),),
     ).fetchone()
-    return str(row["user_id"]) if row else None
+    return row["user_id"] if row else None
 
 
-def revoke_session(connection: db.Connection, raw_key: str) -> None:
+def revoke_session(connection: sqlite3.Connection, raw_key: str) -> None:
     """Revoke the session; an unknown or already-revoked key is a no-op."""
     connection.execute(
-        "UPDATE sessions SET revoked_at = now() WHERE key_hash = %s AND revoked_at IS NULL",
-        (_hash_key(raw_key),),
+        "UPDATE sessions SET revoked_at = ? WHERE key_hash = ? AND revoked_at IS NULL",
+        (_now(), _hash_key(raw_key)),
     )
 
 
@@ -161,13 +163,13 @@ def bearer_key(
 
 def current_user_id(
     raw_key: Annotated[str | None, fastapi.Depends(bearer_key)],
-    pool: Annotated[psycopg_pool.ConnectionPool[db.Connection], fastapi.Depends(db.request_pool)],
+    connection: Annotated[sqlite3.Connection, fastapi.Depends(db.request_connection)],
 ) -> str:
     """The signed-in user's id; a missing, unknown or revoked bearer is a 401."""
     if raw_key is None:
         raise _unauthorized()
 
-    with db.transaction(pool) as connection:
+    with db.transaction(connection):
         user_id = resolve_session(connection, raw_key=raw_key)
     if user_id is None:
         raise _unauthorized()
@@ -181,7 +183,7 @@ def current_user_id(
 def sign_in_with_apple(
     body: models.AppleSignInRequest,
     request: fastapi.Request,
-    pool: Annotated[psycopg_pool.ConnectionPool[db.Connection], fastapi.Depends(db.request_pool)],
+    connection: Annotated[sqlite3.Connection, fastapi.Depends(db.request_connection)],
 ) -> models.SignInResponse:
     try:
         identity = verify_apple_token(
@@ -194,7 +196,7 @@ def sign_in_with_apple(
 
     # The token's email is Apple-verified; the app's copy from the credential is the fallback.
     return _sign_in(
-        pool=pool,
+        connection=connection,
         apple_sub=identity.sub,
         email=identity.email or body.email,
     )
@@ -203,30 +205,32 @@ def sign_in_with_apple(
 @dev_router.post("/dev", response_model=models.SignInResponse)
 def sign_in_dev(
     body: models.DevSignInRequest,
-    pool: Annotated[psycopg_pool.ConnectionPool[db.Connection], fastapi.Depends(db.request_pool)],
+    connection: Annotated[sqlite3.Connection, fastapi.Depends(db.request_connection)],
 ) -> models.SignInResponse:
-    return _sign_in(pool=pool, apple_sub=f"{DEV_SUB_PREFIX}{body.name}", email=None)
+    return _sign_in(
+        connection=connection, apple_sub=f"{DEV_SUB_PREFIX}{body.name}", email=None
+    )
 
 
 @router.post("/logout", status_code=204)
 def logout(
     raw_key: Annotated[str | None, fastapi.Depends(bearer_key)],
-    pool: Annotated[psycopg_pool.ConnectionPool[db.Connection], fastapi.Depends(db.request_pool)],
+    connection: Annotated[sqlite3.Connection, fastapi.Depends(db.request_connection)],
 ) -> None:
     """Revoke the caller's session; a missing, unknown or revoked bearer is a 401, as on every other route."""
     if raw_key is None:
         raise _unauthorized()
 
-    with db.transaction(pool) as connection:
+    with db.transaction(connection):
         if resolve_session(connection, raw_key=raw_key) is None:
             raise _unauthorized()
         revoke_session(connection, raw_key=raw_key)
 
 
 def _sign_in(
-    pool: psycopg_pool.ConnectionPool[db.Connection], *, apple_sub: str, email: str | None
+    connection: sqlite3.Connection, *, apple_sub: str, email: str | None
 ) -> models.SignInResponse:
-    with db.transaction(pool) as connection:
+    with db.transaction(connection):
         user = find_or_create_user(connection, apple_sub=apple_sub, email=email)
         session_key = create_session(connection, user_id=user.id)
     return models.SignInResponse(
@@ -260,3 +264,6 @@ def _unauthorized() -> HTTPException:
 def _hash_key(raw_key: str) -> str:
     return hashlib.sha256(raw_key.encode()).hexdigest()
 
+
+def _now() -> str:
+    return datetime.datetime.now(tz=datetime.UTC).isoformat()
