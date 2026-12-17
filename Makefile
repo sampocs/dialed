@@ -1,4 +1,4 @@
-.PHONY: generate-courses version-bump build-deploy
+.PHONY: generate-courses version-bump build-deploy install-ios
 
 generate-courses:
 	@echo "Generating courses.json..."
@@ -24,3 +24,6 @@ build-deploy:
 	npm run submit:ios
 
 bump-and-build: version-bump build-deploy 
+# Builds a Release build locally and installs it on the connected iPhone (no EAS)
+install-ios:
+	@scripts/install_ios.sh
