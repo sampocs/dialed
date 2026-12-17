@@ -59,6 +59,8 @@ target 'Dialed' do
         if config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'].to_f < 15.1
           config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.1'
         end
+        # Xcode 27's Clang rejects fmt 11's consteval format strings under C++20; C++17 skips that code path.
+        config.build_settings['CLANG_CXX_LANGUAGE_STANDARD'] = 'c++17' if target.name == 'fmt'
       end
     end
 
