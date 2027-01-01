@@ -1,4 +1,8 @@
-.PHONY: generate-courses version-bump build-deploy install-ios
+.PHONY: setup generate-courses version-bump build-deploy install-ios
+
+# Everything a fresh checkout needs. ~/.agents/bin/new-worktree runs it in each new worktree.
+setup:
+	npm ci --silent
 
 generate-courses:
 	@echo "Generating courses.json..."

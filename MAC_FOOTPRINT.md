@@ -16,4 +16,4 @@ change.
 | --- | --- | --- | --- |
 | phone-installer's build checkout for Dialed (its own clone of the repo from GitHub, with node_modules and the iOS build) | `~/.phone-installer/builds/dialed/` | About 2 to 3 GB | `~/.phone-installer/phone-installer unregister dialed` |
 | Xcode build cache for the debug app (`npx expo run:ios`) | `~/Library/Developer/Xcode/DerivedData/Dialed-*` | A few GB | `rm -rf ~/Library/Developer/Xcode/DerivedData/Dialed-*` |
-| Git worktrees (`git gtr new`, per `.gtrconfig`) | `~/.worktrees/dialed/` | A few hundred MB each with node_modules | `git gtr rm <branch>`, or `git gtr clean --merged` |
+| Git worktrees (`~/.agents/bin/new-worktree`) | `~/.worktrees/dialed/` | A few hundred MB each with node_modules | `git worktree remove <path>` (list them with `git worktree list`) |
