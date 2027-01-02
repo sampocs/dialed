@@ -1,8 +1,0 @@
-[worktrees]
-	dir = ~/.worktrees/dialed
-
-[copy]
-include = .env*
-
-[hooks]
-postCreate = npm install
